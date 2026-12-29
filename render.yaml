@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: clinicsign-board
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: SIGN_SPEAK_API_KEY
+        sync: false
+      - key: SIGN_SPEAK_MODEL
+        value: iris.5.glance

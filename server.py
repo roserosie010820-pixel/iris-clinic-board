@@ -1,0 +1,95 @@
+"""ClinicSign Board server (IRIS 5). Stdlib only.
+
+Env: SIGN_SPEAK_API_KEY (secret, server-side only), PORT (default 8787),
+SIGN_SPEAK_MODEL (default iris.5.glance).
+Without key: DEMO mode, clearly labeled, never fakes recognition.
+"""
+import os, json, base64, time, urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+KEY = os.environ.get("SIGN_SPEAK_API_KEY", "")
+MODEL = os.environ.get("SIGN_SPEAK_MODEL", "iris.5.glance")
+PORT = int(os.environ.get("PORT", "8787"))
+MAX_BODY = 30 * 1024 * 1024  # base64 clip cap; reject larger with 413
+HTML = open(os.path.join(os.path.dirname(__file__), "index.html"), encoding="utf-8").read()
+
+
+def extract_text(out):
+    """Normalize Sign-Speak response shapes to plain caption text."""
+    pred = out.get("prediction", out.get("predictions", ""))
+    if isinstance(pred, str):
+        return pred
+    if isinstance(pred, list):
+        parts = []
+        for p in pred:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict):
+                parts.append(str(p.get("prediction") or p.get("text") or ""))
+        return " ".join(x for x in parts if x).strip()
+    return str(pred or "")
+
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, body, ctype="application/json"):
+        b = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path in ("/healthz", "/health"):
+            return self._send(200, {"ok": True, "demo": not KEY, "model": MODEL})
+        if self.path in ("/", "/index.html"):
+            return self._send(200, HTML.encode(), "text/html; charset=utf-8")
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path != "/recognize":
+            return self._send(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return self._send(400, {"error": "empty body"})
+        if n > MAX_BODY:
+            return self._send(413, {"error": "clip too large (max ~22MB video)"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+            payload = body.get("payload", "")
+            if not payload:
+                return self._send(400, {"error": "missing payload (base64 video)"})
+            base64.b64decode(payload, validate=True)
+        except Exception as e:
+            return self._send(400, {"error": f"bad request: {e}"})
+        if not KEY:
+            return self._send(200, {"demo": True, "text":
+                "DEMO MODE: set SIGN_SPEAK_API_KEY for live IRIS 5 recognition."})
+        t0 = time.time()
+        req = urllib.request.Request(
+            "https://api.sign-speak.com/recognize-sign",
+            data=json.dumps({"payload": payload, "request_class": "BLOCKING",
+                             "model": MODEL}).encode(),
+            headers={"X-api-key": KEY, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                out = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return self._send(502, {"error": f"Sign-Speak HTTP {e.code}",
+                                    "detail": e.read()[:300].decode("utf-8", "replace")})
+        except Exception as e:
+            return self._send(502, {"error": f"Sign-Speak unreachable: {e}"})
+        return self._send(200, {"demo": False, "model": MODEL,
+                                "latency_s": round(time.time() - t0, 2),
+                                "text": extract_text(out), "raw": out})
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    print(f"ClinicSign Board on :{PORT} demo={not KEY} model={MODEL}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

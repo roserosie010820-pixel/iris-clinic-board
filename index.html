@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClinicSign Board — two-way clinic communication</title>
+<style>
+body{font-family:system-ui;margin:2rem;background:#0b1220;color:#fff;max-width:60rem}
+#board{font-size:2.6rem;line-height:1.25;min-height:8rem;background:#fff;color:#111;
+border-radius:1rem;padding:1.5rem;margin:1rem 0}
+button,input{font-size:1.1rem;margin:.3rem;padding:.6rem 1rem;border-radius:.6rem}
+button:focus-visible,input:focus-visible{outline:3px solid #ffd166;outline-offset:2px}
+#status{color:#ffd166;min-height:1.4rem}
+video{max-width:100%;border-radius:1rem;background:#000}
+</style>
+<h1>ClinicSign Board</h1>
+<p>For Deaf patients at clinic front desks: sign to the camera (or upload a clip),
+IRIS 5 turns it into large-caption English. Staff replies appear in large text
+and are spoken aloud. No clip is stored server-side.</p>
+<p id="status" role="status" aria-live="polite"></p>
+<video id="v" autoplay muted playsinline width="480"></video><br>
+<button onclick="startCam()">1. Start camera</button>
+<button id="recBtn" onclick="toggleRec()" disabled>2. Record sign (5s)</button>
+<input type="file" id="f" accept="video/*" aria-label="Upload a signing clip">
+<button onclick="recognizeFile()">Recognize uploaded clip</button>
+<div id="board" aria-live="polite">Waiting…</div>
+<input id="reply" size="40" placeholder="Staff reply" aria-label="Staff reply">
+<button onclick="show(replyEl.value)">Show + speak reply</button><br>
+<button onclick="show('Where does it hurt? Point to the pain scale, 1 to 10.')">Pain scale</button>
+<button onclick="show('Do you have any allergies?')">Allergies</button>
+<button onclick="show('Please wait here. We will call your name on this board.')">Wait</button>
+<button onclick="show('Your insurance card and photo ID, please.')">Insurance</button>
+<script>
+const v=document.getElementById('v'),board=document.getElementById('board'),
+statusEl=document.getElementById('status'),f=document.getElementById('f'),
+replyEl=document.getElementById('reply'),recBtn=document.getElementById('recBtn');
+let stream=null,rec=null,chunks=[];
+async function startCam(){
+  try{stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+    v.srcObject=stream;recBtn.disabled=false;statusEl.textContent='Camera on. Press Record, sign for up to 5 seconds.';}
+  catch(e){statusEl.textContent='Camera unavailable ('+e.name+'). Upload a clip instead.';}
+}
+function toggleRec(){
+  if(rec&&rec.state==='recording'){rec.stop();return;}
+  chunks=[];rec=new MediaRecorder(stream);
+  rec.ondataavailable=e=>chunks.push(e.data);
+  rec.onstop=async()=>{recBtn.textContent='2. Record sign (5s)';
+    await recognizeBlob(new Blob(chunks,{type:rec.mimeType||'video/webm'}));};
+  rec.start();recBtn.textContent='Stop + recognize';
+  statusEl.textContent='Recording… sign now.';
+  setTimeout(()=>{if(rec.state==='recording')rec.stop();},5000);
+}
+function show(t){if(!t)return;board.textContent=t;
+  speechSynthesis.speak(new SpeechSynthesisUtterance(t));}
+async function recognizeFile(){
+  if(!f.files[0]){statusEl.textContent='Choose a clip first.';return;}
+  await recognizeBlob(f.files[0]);
+}
+async function recognizeBlob(blob){
+  if(blob.size>22*1024*1024){statusEl.textContent='Clip too large; keep it under ~22MB.';return;}
+  statusEl.textContent='Recognizing with IRIS 5…';board.textContent='…';
+  const buf=await blob.arrayBuffer();let s='';const u=new Uint8Array(buf);
+  for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode(...u.subarray(i,i+8192));
+  try{
+    const r=await fetch('/recognize',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({payload:btoa(s)})});
+    const j=await r.json();
+    if(!r.ok){board.textContent='Recognition failed.';statusEl.textContent=j.error||r.status;return;}
+    board.textContent=j.text||'(no caption returned)';
+    statusEl.textContent=j.demo?'Demo mode (no API key on server).'
+      :'IRIS 5 '+j.model+' · '+j.latency_s+'s';
+  }catch(e){board.textContent='Network error.';statusEl.textContent=String(e);}
+}
+fetch('/healthz').then(r=>r.json()).then(j=>{
+  statusEl.textContent=j.demo?'Demo mode: recognition is labeled DEMO until the server key is set.'
+    :'Live IRIS 5 ('+j.model+') ready.';}).catch(()=>{});
+</script>
+</html>
