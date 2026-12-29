@@ -4,7 +4,7 @@ Env: SIGN_SPEAK_API_KEY (secret, server-side only), PORT (default 8787),
 SIGN_SPEAK_MODEL (default iris.5.glance).
 Without key: DEMO mode, clearly labeled, never fakes recognition.
 """
-import os, json, base64, time, urllib.request, urllib.error
+import os, json, base64, time, uuid, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = os.environ.get("SIGN_SPEAK_API_KEY", "")
@@ -16,7 +16,8 @@ HTML = open(os.path.join(os.path.dirname(__file__), "index.html"), encoding="utf
 
 def extract_text(out):
     """Normalize Sign-Speak response shapes to plain caption text."""
-    pred = out.get("prediction", out.get("predictions", ""))
+    pred = (out.get("prediction") or out.get("predictions") or out.get("text")
+            or out.get("transcript") or out.get("result") or "")
     if isinstance(pred, str):
         return pred
     if isinstance(pred, list):
@@ -62,18 +63,33 @@ class H(BaseHTTPRequestHandler):
             payload = body.get("payload", "")
             if not payload:
                 return self._send(400, {"error": "missing payload (base64 video)"})
-            base64.b64decode(payload, validate=True)
+            clip = base64.b64decode(payload, validate=True)
         except Exception as e:
             return self._send(400, {"error": f"bad request: {e}"})
         if not KEY:
             return self._send(200, {"demo": True, "text":
                 "DEMO MODE: set SIGN_SPEAK_API_KEY for live IRIS 5 recognition."})
         t0 = time.time()
+        # Sniff container so multipart filename/mime match the actual clip.
+        if clip[4:8] == b"ftyp":
+            fname, mime = "clip.mp4", "video/mp4"
+        elif clip[:4] == b"\x1a\x45\xdf\xa3":
+            fname, mime = "clip.webm", "video/webm"
+        else:
+            fname, mime = "clip.mp4", "video/mp4"
+        boundary = "----iris" + uuid.uuid4().hex
+        parts = []
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="model"\r\n\r\n{MODEL}\r\n'.encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="file"; filename="{fname}"\r\n'
+                     f"Content-Type: {mime}\r\n\r\n".encode() + clip + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
         req = urllib.request.Request(
-            "https://api.sign-speak.com/recognize-sign",
-            data=json.dumps({"payload": payload, "request_class": "BLOCKING",
-                             "model": MODEL}).encode(),
-            headers={"X-api-key": KEY, "Content-Type": "application/json"})
+            "https://api.sign-speak.com/v1/recognitions",
+            data=b"".join(parts),
+            headers={"Authorization": f"Bearer {KEY}",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"})
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
                 out = json.loads(r.read())
