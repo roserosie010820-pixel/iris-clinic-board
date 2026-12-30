@@ -42,7 +42,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/healthz", "/health"):
-            return self._send(200, {"ok": True, "demo": not KEY, "model": MODEL})
+            return self._send(200, {"ok": True, "demo": not KEY, "model": MODEL,
+                                    "build": "v1-translations+legacy-fallback"})
         if self.path in ("/", "/index.html"):
             return self._send(200, HTML.encode(), "text/html; charset=utf-8")
         return self._send(404, {"error": "not found"})
