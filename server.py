@@ -105,8 +105,37 @@ class H(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(poll, timeout=30) as r:
                     out = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            return self._send(502, {"error": f"Sign-Speak HTTP {e.code}",
-                                    "detail": e.read()[:300].decode("utf-8", "replace")})
+            detail = e.read()[:300].decode("utf-8", "replace")
+            if e.code != 401:
+                return self._send(502, {"error": f"Sign-Speak HTTP {e.code}",
+                                        "detail": detail})
+            # Legacy fallback: older keys authenticate via X-api-key on
+            # POST /recognize-sign (JSON payload, BLOCKING). Only on v1 401.
+            legacy = json.dumps({
+                "payload": base64.b64encode(clip).decode(),
+                "single_recognition_mode": True,
+                "request_class": "BLOCKING",
+                "model": MODEL,
+            }).encode()
+            req2 = urllib.request.Request(
+                "https://api.sign-speak.com/recognize-sign",
+                data=legacy,
+                headers={"X-api-key": KEY,
+                         "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req2, timeout=120) as r:
+                    out = json.loads(r.read())
+            except urllib.error.HTTPError as e2:
+                return self._send(502, {
+                    "error": f"Sign-Speak HTTP {e2.code} (legacy fallback)",
+                    "detail": e2.read()[:300].decode("utf-8", "replace")})
+            except Exception as e2:
+                return self._send(502, {
+                    "error": f"Sign-Speak legacy unreachable: {e2}"})
+            return self._send(200, {"demo": False, "model": MODEL,
+                                    "latency_s": round(time.time() - t0, 2),
+                                    "status": "completed-legacy",
+                                    "text": extract_text(out), "raw": out})
         except Exception as e:
             return self._send(502, {"error": f"Sign-Speak unreachable: {e}"})
         if out.get("status") == "failed":
