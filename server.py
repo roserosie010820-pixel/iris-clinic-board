@@ -7,7 +7,7 @@ Without key: DEMO mode, clearly labeled, never fakes recognition.
 import os, json, base64, time, uuid, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-KEY = os.environ.get("SIGN_SPEAK_API_KEY", "")
+KEY = os.environ.get("SIGN_SPEAK_API_KEY", "").strip()
 MODEL = os.environ.get("SIGN_SPEAK_MODEL", "iris.5.glance")
 PORT = int(os.environ.get("PORT", "8787"))
 MAX_BODY = 30 * 1024 * 1024  # base64 clip cap; reject larger with 413
@@ -70,36 +70,51 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"demo": True, "text":
                 "DEMO MODE: set SIGN_SPEAK_API_KEY for live IRIS 5 recognition."})
         t0 = time.time()
-        # Sniff container so multipart filename/mime match the actual clip.
+        # Official v1: POST /v1/sign/translations, Bearer secret key, JSON
+        # input.data (base64 inline) + mime_type; 202 queued, then poll
+        # GET /v1/sign/translations/{id} until terminal status.
+        # Sniff container so mime_type matches the actual clip.
         if clip[4:8] == b"ftyp":
-            fname, mime = "clip.mp4", "video/mp4"
+            mime = "video/mp4"
         elif clip[:4] == b"\x1a\x45\xdf\xa3":
-            fname, mime = "clip.webm", "video/webm"
+            mime = "video/webm"
         else:
-            fname, mime = "clip.mp4", "video/mp4"
-        boundary = "----iris" + uuid.uuid4().hex
-        parts = []
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
-                     f'name="model"\r\n\r\n{MODEL}\r\n'.encode())
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
-                     f'name="file"; filename="{fname}"\r\n'
-                     f"Content-Type: {mime}\r\n\r\n".encode() + clip + b"\r\n")
-        parts.append(f"--{boundary}--\r\n".encode())
+            mime = "video/mp4"
+        payload_out = json.dumps({
+            "model": MODEL,
+            "input": {"data": base64.b64encode(clip).decode(),
+                      "mime_type": mime},
+            "response_format": "json",
+        }).encode()
+        headers = {"Authorization": f"Bearer {KEY}",
+                   "Content-Type": "application/json"}
         req = urllib.request.Request(
-            "https://api.sign-speak.com/v1/recognitions",
-            data=b"".join(parts),
-            headers={"Authorization": f"Bearer {KEY}",
-                     "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            "https://api.sign-speak.com/v1/sign/translations",
+            data=payload_out, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
                 out = json.loads(r.read())
+            tid = out.get("id")
+            deadline = time.time() + 100
+            while tid and out.get("status") in ("queued", "in_progress") \
+                    and time.time() < deadline:
+                time.sleep(2)
+                poll = urllib.request.Request(
+                    f"https://api.sign-speak.com/v1/sign/translations/{tid}",
+                    headers={"Authorization": f"Bearer {KEY}"})
+                with urllib.request.urlopen(poll, timeout=30) as r:
+                    out = json.loads(r.read())
         except urllib.error.HTTPError as e:
             return self._send(502, {"error": f"Sign-Speak HTTP {e.code}",
                                     "detail": e.read()[:300].decode("utf-8", "replace")})
         except Exception as e:
             return self._send(502, {"error": f"Sign-Speak unreachable: {e}"})
+        if out.get("status") == "failed":
+            return self._send(502, {"error": "Sign-Speak translation failed",
+                                    "detail": json.dumps(out.get("error"))[:300]})
         return self._send(200, {"demo": False, "model": MODEL,
                                 "latency_s": round(time.time() - t0, 2),
+                                "status": out.get("status"),
                                 "text": extract_text(out), "raw": out})
 
     def log_message(self, *a):
